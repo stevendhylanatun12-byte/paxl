@@ -1,0 +1,1448 @@
+-- PSX Fan Made | Mod Menu (Rayfield Gen2)
+-- Feature: Auto Destroy Coins
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local LocalPlayer = Players.LocalPlayer
+
+-- Tear down a previous run of this menu so live-reload never stacks UI or loops.
+local previous = getgenv().__PSX_FAN_MOD_MENU
+if type(previous) == "table" and type(previous.Destroy) == "function" then
+    pcall(previous.Destroy)
+end
+
+local function sweepOldScreens()
+    pcall(function()
+        local containers = {}
+        local hui = gethui and gethui() or nil
+        if hui then
+            table.insert(containers, hui)
+        end
+        table.insert(containers, game:GetService("CoreGui"))
+        local playerGui = LocalPlayer:FindFirstChild("PlayerGui")
+        if playerGui then
+            table.insert(containers, playerGui)
+        end
+        for _, container in ipairs(containers) do
+            for _, gui in ipairs(container:GetChildren()) do
+                if gui:IsA("ScreenGui") then
+                    for _, child in ipairs(gui:GetChildren()) do
+                        if
+                            child:IsA("Frame")
+                            and (child.Name == "PSX Fan Made" or child.Name == "Probe Window")
+                        then
+                            gui:Destroy()
+                            break
+                        end
+                    end
+                end
+            end
+        end
+    end)
+end
+sweepOldScreens()
+
+-- Load the UI library defensively so a failed HTTP request or compile error
+-- produces one clear message instead of a confusing nil-index error later.
+local rayfieldOk, Rayfield = pcall(function()
+    local source = game:HttpGet("https://sirius.menu/gen2")
+    local loader = loadstring(source)
+    assert(type(loader) == "function", "Rayfield loader did not compile")
+    return loader()
+end)
+
+if not rayfieldOk or type(Rayfield) ~= "table" or type(Rayfield.CreateWindow) ~= "function" then
+    warn("[PSX Fan Made] UI failed to load: " .. tostring(Rayfield))
+    return
+end
+local window = Rayfield:CreateWindow({
+    name = "PSX Fan Made",
+    subtitle = "Farming  |  Collection  |  Travel",
+    sidebarLayout = true,
+})
+
+local tab = window:CreateTab({
+    name = "Farming",
+    icon = 93364949241311,
+})
+
+local extrasTab = window:CreateTab({
+    name = "Collection",
+    icon = 93364949241311,
+})
+
+local worldTab = window:CreateTab({
+    name = "Travel",
+    icon = 93364949241311,
+})
+
+local function getLibrary()
+    local module = ReplicatedStorage:FindFirstChild("Library")
+    if not module then
+        return nil
+    end
+    local ok, lib = pcall(require, module)
+    if ok and type(lib) == "table" then
+        return lib
+    end
+    return nil
+end
+
+-- The game's Network library checks who is calling it and silently drops calls
+-- from executor threads. Its first upvalue on Fire/Invoke is that guard; swap
+-- it for an allow-all so the menu can use the normal signal API.
+local function unlockNetwork(net)
+    if type(net) ~= "table" then
+        return
+    end
+    for _, method in ipairs({ "Fire", "Invoke" }) do
+        local fn = net[method]
+        if type(fn) == "function" then
+            pcall(function()
+                local ups = debug.getupvalues(fn)
+                local guard = ups and ups[1]
+                if type(guard) == "function" then
+                    local info = debug.getinfo(guard)
+                    if info and info.numparams == 1 then
+                        debug.setupvalue(fn, 1, function()
+                            return true
+                        end)
+                    end
+                end
+            end)
+        end
+    end
+end
+
+local library = getLibrary()
+
+local net = library and library.Network
+if net then
+    unlockNetwork(net)
+end
+
+local function getThings()
+    local things = workspace:FindFirstChild("__THINGS")
+    if things then
+        return things
+    end
+    local lib = library or getLibrary()
+    if lib then
+        local ok, value = pcall(function()
+            return lib.Things
+        end)
+        if ok and typeof(value) == "Instance" then
+            return value
+        end
+    end
+    return nil
+end
+
+local function getPlayerPosition()
+    local character = LocalPlayer.Character
+    if character then
+        local root = character:FindFirstChild("HumanoidRootPart") or character.PrimaryPart
+        if root then
+            return root.Position
+        end
+    end
+    local camera = workspace.CurrentCamera
+    if camera then
+        return camera.CFrame.Position
+    end
+    return Vector3.zero
+end
+
+local getPetStateTable
+
+local function getMyPetIds()
+    -- The game's pet state table is authoritative and includes our pet UIDs.
+    local petTable = getPetStateTable and getPetStateTable()
+    if petTable then
+        local ids = {}
+        for petId, info in pairs(petTable) do
+            if
+                type(info) == "table"
+                and type(info.spawned) == "table"
+                and info.spawned.owner == LocalPlayer
+            then
+                ids[#ids + 1] = petId
+            end
+        end
+        if #ids > 0 then
+            return ids
+        end
+    end
+
+    local things = getThings()
+
+     if not things then
+        return {}
+    end
+    local petsFolder = things:FindFirstChild("Pets")
+    if not petsFolder then
+        return {}
+    end
+
+    local ids = {}
+    local name = LocalPlayer.Name
+    local displayName = LocalPlayer.DisplayName
+    local userId = LocalPlayer.UserId
+
+    for _, pet in ipairs(petsFolder:GetChildren()) do
+        if pet:IsA("BasePart") then
+            local owner = pet:GetAttribute("Owner")
+            if owner == name or owner == displayName or owner == userId then
+                local id = pet:GetAttribute("ID")
+                if type(id) ~= "string" then
+                    id = pet.Name
+                end
+                if ids[id] == nil then
+                    ids[id] = true
+                    ids[#ids + 1] = id
+                end
+            end
+        end
+    end
+    return ids
+end
+
+local function isMegaChestCoin(coin)
+    if not coin then
+        return false
+    end
+    local name = string.lower(tostring(coin:GetAttribute("Name") or ""))
+    if string.find(name, "mega chest", 1, true) then
+        return true
+    end
+    local chestId = workspace:GetAttribute("ChristmasRngChestId")
+    return chestId ~= nil and tostring(chestId) ~= "" and coin.Name == tostring(chestId)
+end
+
+local function isCoinAttackable(coin)
+    if not coin or coin.Parent == nil then
+        return false
+    end
+    local hp = tonumber(coin:GetAttribute("Health"))
+    return hp ~= nil
+        and hp > 0
+        and coin:GetAttribute("HasLanded") ~= false
+        and coin:GetAttribute("IsFalling") ~= true
+end
+
+local function findMegaChest()
+    local things = getThings()
+    local coinFolder = things and things:FindFirstChild("Coins")
+    if not coinFolder then
+        return nil
+    end
+    local chestId = workspace:GetAttribute("ChristmasRngChestId")
+    if chestId ~= nil and tostring(chestId) ~= "" then
+        local byId = coinFolder:FindFirstChild(tostring(chestId))
+        if byId and isCoinAttackable(byId) then
+            return byId
+        end
+    end
+    for _, coin in ipairs(coinFolder:GetChildren()) do
+        if isCoinAttackable(coin) and isMegaChestCoin(coin) then
+            return coin
+        end
+    end
+    return nil
+end
+
+local AREA_NAMES = {
+    "Holiday Village",
+    "Frosted Pines",
+    "Gingerbread Castle",
+    "Crystal Gorge",
+    "Present Valley",
+}
+
+local coinAreaFilter = "All Areas"
+
+local function getMap()
+    local lib = library or getLibrary()
+    if lib then
+        local ok, map = pcall(function()
+            return lib.WorldCmds.GetMap()
+        end)
+        if ok and typeof(map) == "Instance" then
+            return map
+        end
+    end
+    return workspace:FindFirstChild("__MAP")
+end
+
+local function teleportToArea(areaName)
+    local character = LocalPlayer.Character
+    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+    local root = character and (character:FindFirstChild("HumanoidRootPart") or character.PrimaryPart)
+    if not character or not root then
+        return false, "No character"
+    end
+    local map = getMap()
+    local teleports = map and map:FindFirstChild("Teleports")
+    local pad = teleports and teleports:FindFirstChild(areaName)
+    if not (pad and pad:IsA("BasePart")) then
+        return false, "Missing teleport pad"
+    end
+    local hipHeight = humanoid and humanoid.HipHeight or 2
+    -- Move the root directly; this also works when Model.PrimaryPart is unset.
+
+    root.CFrame = pad.CFrame + Vector3.new(0, hipHeight + 1, 0)
+    return true
+end
+
+local petTeleportEnabled = true
+local petTeleportToggle
+local petStatusText
+local petStateScript = nil
+local petStateTable = nil
+local petTargetCoin = nil
+local petTargetIds = {}
+
+getPetStateTable = function()
+    if petStateScript and petStateTable then
+        local ok, valid = pcall(function()
+            if petStateScript.Parent == nil then
+                return false
+            end
+            local env = getsenv(petStateScript)
+            return type(env) == "table"
+                and type(env.NetworkUpdate) == "function"
+                and next(petStateTable) ~= nil
+        end)
+        if ok and valid then
+            return petStateTable
+        end
+    end
+
+    local playerScripts = LocalPlayer:FindFirstChild("PlayerScripts")
+    local scripts = playerScripts and playerScripts:FindFirstChild("Scripts", true)
+    local gameFolder = scripts and scripts:FindFirstChild("Game")
+    if not gameFolder then
+        return nil
+    end
+
+    local candidates = {}
+    for _, child in ipairs(gameFolder:GetChildren()) do
+        if typeof(child) == "Instance" and child:IsA("LocalScript") and child.Name == "Pets" then
+            table.insert(candidates, 1, child)
+        elseif typeof(child) == "Instance" and child:IsA("LocalScript") and child.Name == "PetsRecovered" then
+            candidates[#candidates + 1] = child
+        end
+    end
+
+    for _, petsScript in ipairs(candidates) do
+        local ok, env = pcall(getsenv, petsScript)
+        if ok and type(env) == "table" and type(env.NetworkUpdate) == "function" then
+            local okUps, ups = pcall(debug.getupvalues, env.NetworkUpdate)
+            local table_ = okUps and type(ups) == "table" and ups[1] or nil
+            if type(table_) == "table" then
+                petStateScript = petsScript
+                petStateTable = table_
+                return table_
+            end
+        end
+    end
+    return nil
+
+    end
+
+local function clearPetTarget()
+    petTargetCoin = nil
+    petTargetIds = {}
+end
+
+-- These are the movement constants used by the game's PetsRender when farming.
+local PET_FARM_DISTANCE = { 2.6, 7.4, 22.3, 33 }
+
+local function getPetSizeClass(info)
+    local class = 1
+    local ok, def = pcall(function()
+        local lib = library or getLibrary()
+        local directory = lib and lib.Directory
+        local pets = directory and directory.Pets
+        local id = info.spawned.id
+        return pets and pets[id]
+    end)
+    if ok and type(def) == "table" then
+        if def.gargantuan then
+            class = 4
+        elseif def.titanic then
+            class = 3
+        elseif def.huge then
+            class = 2
+        end
+    end
+    return class
+end
+
+local function getGroundY(x, z, fromY)
+    local ok, y = pcall(function()
+        local params = RaycastParams.new()
+        params.FilterType = Enum.RaycastFilterType.Exclude
+        local exclude = {}
+        local things = getThings()
+        if things then
+            for _, name in ipairs({ "Pets", "Coins", "Orbs" }) do
+                local folder = things:FindFirstChild(name)
+                if folder then
+                    exclude[#exclude + 1] = folder
+                end
+            end
+        end
+        if LocalPlayer.Character then
+            exclude[#exclude + 1] = LocalPlayer.Character
+        end
+        params.FilterDescendantsInstances = exclude
+        local hit = workspace:Raycast(Vector3.new(x, fromY, z), Vector3.new(0, -200, 0), params)
+        if hit then
+            return hit.Position.Y
+        end
+        return nil
+    end)
+    if ok and type(y) == "number" then
+        return y
+    end
+    return nil
+
+    end
+
+-- Put the pet's interpolation state exactly where the game's own PetsRender
+-- expects a farming pet to be, so it snaps there in one frame and triggers
+-- the game's real arrived -> onArrive -> Farm Coin flow.
+local function snapPetToCoin(info, coinPart, rotation)
+    if not (coinPart and coinPart:IsA("BasePart")) then
+        return
+    end
+    local class = getPetSizeClass(info)
+    local meshOffsetZ = 0
+    pcall(function()
+        meshOffsetZ = info.spawned.mesh.Offset.Z
+    end)
+    local distance = PET_FARM_DISTANCE[class] / 2 + 2.5 - meshOffsetZ
+    for k = 1, class do
+        distance += PET_FARM_DISTANCE[k] * 0.333
+    end
+    local radius = math.max(coinPart.Size.X, coinPart.Size.Z) / 2 * 1.1
+    distance += math.max(4.5, radius)
+
+    local destination = (coinPart.CFrame
+        * CFrame.Angles(0, math.rad(rotation or 0), 0)
+        * CFrame.new(0, 0, distance)).Position
+    local groundY = getGroundY(destination.X, destination.Z, coinPart.Position.Y + 30)
+    if groundY == nil then
+        groundY = info.lastRaycastLerp and info.lastRaycastLerp.Position.Y or (coinPart.Position.Y - 3)
+    end
+
+    info.lastPositionLerp = CFrame.new(destination.X, 0, destination.Z)
+    info.lastRaycastLerp = CFrame.new(0, groundY, 0)
+    info.lastRaycast = Vector3.new(destination.X, groundY, destination.Z)
+
+    pcall(function()
+        local fromXZ = Vector3.new(destination.X, 0, destination.Z)
+        local toXZ = Vector3.new(coinPart.Position.X, 0, coinPart.Position.Z)
+        if (toXZ - fromXZ).Magnitude > 0.001 then
+            local _, yaw = CFrame.lookAt(fromXZ, toXZ):ToOrientation()
+            info.lastRotationLerp = CFrame.fromOrientation(0, yaw, 0)
+        end
+    end)
+end
+
+local function releasePetFarming()
+    local petTable = getPetStateTable()
+    if petTable then
+        for _, info in pairs(petTable) do
+            if
+                type(info) == "table"
+                and type(info.spawned) == "table"
+                and info.spawned.owner == LocalPlayer
+                and (info.farming or info.target ~= info.spawned.owner)
+            then
+                if info.selectionFx then
+                    pcall(info.selectionFx)
+                    info.selectionFx = nil
+                end
+                info.farming = false
+                info.target = info.spawned.owner
+                info.networkTarget = info.spawned.owner
+                info.onArrive = nil
+                info.arrived = false
+                info.targetuid = (info.targetuid or 0) + 1
+                info.farmingTick = nil
+            end
+        end
+    end
+    clearPetTarget()
+end
+
+local function applyPetFarming(coin, acceptedIds)
+    if not coin or coin.Parent == nil then
+        return 0
+    end
+    local posPart = coin:FindFirstChild("POS")
+    local coinPart = coin:FindFirstChild("Coin")
+    if not (coinPart and coinPart:IsA("BasePart")) then
+        coinPart = posPart
+    end
+    local coinId = coin:GetAttribute("ID")
+    local petTable = getPetStateTable()
+    if
+        not (posPart and posPart:IsA("BasePart"))
+        or not (coinPart and coinPart:IsA("BasePart"))
+        or coinId == nil
+        or not petTable
+    then
+        return 0
+    end
+
+    local entries = {}
+    for _, petId in ipairs(acceptedIds or {}) do
+        local info = petTable[petId]
+        if
+            type(info) == "table"
+            and type(info.spawned) == "table"
+            and info.spawned.owner == LocalPlayer
+        then
+            entries[#entries + 1] = { id = petId, info = info }
+        end
+    end
+
+    local total = #entries
+    for index, entry in ipairs(entries) do
+        local info = entry.info
+        local rotation = ((index - 1) / math.max(total, 1)) * 360
+        local fresh = not (info.farming and info.target == posPart)
+
+        if fresh then
+            info.farming = true
+            info.target = posPart
+            info.arrived = false
+            info.targetuid = (info.targetuid or 0) + 1
+            info.randomRotation = rotation
+            info.networkTarget = posPart
+            local uid = info.targetuid
+            info.onArrive = function()
+                if
+                    petTable[entry.id] == info
+                    and info.farming
+                    and info.target == posPart
+                    and uid == info.targetuid
+                    and posPart.Parent ~= nil
+                then
+                    if net and type(net.Fire) == "function" then
+                        pcall(net.Fire, "Farm Coin", coinId, entry.id)
+                    end
+                end
+            end
+        else
+
+        info.networkTarget = posPart
+            if info.randomRotation == nil then
+                info.randomRotation = rotation
+            end
+            if not info.arrived and info.onArrive == nil then
+                info.targetuid = (info.targetuid or 0) + 1
+                local uid = info.targetuid
+                info.onArrive = function()
+                    if
+                        petTable[entry.id] == info
+                        and info.farming
+                        and info.target == posPart
+                        and uid == info.targetuid
+                        and posPart.Parent ~= nil
+                    then
+                        if net and type(net.Fire) == "function" then
+                            pcall(net.Fire, "Farm Coin", coinId, entry.id)
+                        end
+                    end
+                end
+            end
+        end
+
+        if petTeleportEnabled and not info.arrived then
+            snapPetToCoin(info, coinPart, info.randomRotation)
+        end
+    end
+
+    petTargetCoin = coin
+    petTargetIds = acceptedIds
+    return total
+end
+
+local lastPetUiUpdate = 0
+local function refreshPetStatus(force)
+    local now = os.clock()
+    if not force and now - lastPetUiUpdate < 0.3 then
+        return
+    end
+    lastPetUiUpdate = now
+    if not petStatusText then
+        return
+    end
+    local text
+    if not petTeleportEnabled then
+        text = "Off | Pets walk to their target"
+    elseif petTargetCoin and petTargetCoin.Parent and #petTargetIds > 0 then
+        text = string.format("On | Snapped %d pets to target", #petTargetIds)
+    else
+        text = "On | Ready - pets snap instantly to target"
+    end
+    pcall(function()
+        petStatusText:Set(text)
+    end)
+end
+
+local function selectTargetCoin()
+    local things = getThings()
+    if not things then
+        return nil, 0
+
+        end
+    local coinFolder = things:FindFirstChild("Coins")
+    if not coinFolder then
+        return nil, 0
+    end
+
+    local position = getPlayerPosition()
+    local best, bestHp, bestDistance = nil, math.huge, math.huge
+    local validCount = 0
+
+    for _, coin in ipairs(coinFolder:GetChildren()) do
+        local id = coin:GetAttribute("ID")
+        local hp = tonumber(coin:GetAttribute("Health"))
+        local landed = coin:GetAttribute("HasLanded")
+        local falling = coin:GetAttribute("IsFalling")
+
+        local areaMatch = coinAreaFilter == "All Areas"
+            or tostring(coin:GetAttribute("Area")) == coinAreaFilter
+
+        if
+            id ~= nil
+            and hp
+            and hp > 0
+            and landed ~= false
+            and falling ~= true
+            and not isMegaChestCoin(coin)
+            and areaMatch
+        then
+            validCount += 1
+            local posPart = coin:FindFirstChild("POS")
+            local distance = math.huge
+            if posPart and posPart:IsA("BasePart") then
+                distance = (posPart.Position - position).Magnitude
+            end
+            if not best or hp < bestHp or (hp == bestHp and distance < bestDistance) then
+                best, bestHp, bestDistance = coin, hp, distance
+            end
+        end
+    end
+
+    return best, validCount
+end
+
+local autoEnabled = false
+local loopGeneration = 0
+local destroyedCount = 0
+local lastUiUpdate = 0
+local state = {
+    coinCount = 0,
+    petCount = 0,
+    note = "Idle",
+    lastTarget = nil,
+}
+
+local statusText
+local toggle
+local megaStatusText
+local megaToggle
+
+local megaEnabled = false
+local megaLoopGeneration = 0
+local megaDestroyedCount = 0
+local lastMegaUiUpdate = 0
+local megaState = {
+    petCount = 0,
+    note = "Idle",
+    lastTarget = nil,
+}
+
+local function refreshStatus(force)
+    local now = os.clock()
+    if not force and now - lastUiUpdate < 0.3 then
+        return
+    end
+    lastUiUpdate = now
+    if statusText then
+        local text = string.format(
+            "%s | Destroyed: %d | Coins: %d | Pets: %d",
+            state.note,
+            destroyedCount,
+            state.coinCount,
+            state.petCount
+        )
+        pcall(function()
+            statusText:Set(text)
+        end)
+    end
+end
+
+local function checkDestroyedTarget()
+    local target = state.lastTarget
+    if not target then
+        return false
+    end
+    local alive = false
+    pcall(function()
+        alive = target.Parent ~= nil and (tonumber(target:GetAttribute("Health")) or 0) > 0
+    end)
+    if not alive then
+        destroyedCount += 1
+        state.lastTarget = nil
+        releasePetFarming()
+        return true
+    end
+    return false
+end
+
+local function isActive(generation)
+    return autoEnabled and generation == loopGeneration
+end
+
+local function doTick(generation)
+    if not isActive(generation) then
+        return "stop"
+    end
+    if not net then
+        library = library or getLibrary()
+        net = library and library.Network
+
+        if net then
+            unlockNetwork(net)
+        end
+    end
+    if not net or type(net.Invoke) ~= "function" or type(net.Fire) ~= "function" then
+        state.note = "Waiting for game network..."
+        return "wait"
+    end
+
+    if megaEnabled and findMegaChest() then
+        state.note = "Mega Chest priority"
+        return "mega"
+    end
+
+    checkDestroyedTarget()
+
+    local petIds = getMyPetIds()
+    state.petCount = #petIds
+    if #petIds == 0 then
+        state.note = "No pets equipped"
+        releasePetFarming()
+        return "pet"
+    end
+
+    local coin, coinCount = selectTargetCoin()
+    state.coinCount = coinCount or 0
+    if not coin then
+        state.note = "No coins available"
+        releasePetFarming()
+        return "coin"
+    end
+
+    local coinId = coin:GetAttribute("ID")
+    local okJoin, joined = pcall(net.Invoke, "Join Coin", coinId, petIds)
+
+    -- A nil result means the network guard dropped the call; refresh it and retry.
+    if type(joined) ~= "table" then
+        unlockNetwork(net)
+        okJoin, joined = pcall(net.Invoke, "Join Coin", coinId, petIds)
+    end
+    if not isActive(generation) then
+        return "stop"
+    end
+
+    local accepted = {}
+    if okJoin and type(joined) == "table" then
+        for petId, success in pairs(joined) do
+            if success then
+                accepted[#accepted + 1] = petId
+            end
+        end
+    end
+    if #accepted == 0 then
+        accepted = petIds
+    end
+
+    for _, petId in ipairs(accepted) do
+        pcall(net.Fire, "Farm Coin", coinId, petId)
+    end
+
+    state.lastTarget = coin
+    state.note = "Destroying coins..."
+    applyPetFarming(coin, accepted)
+    return "ok"
+end
+
+local function startLoop()
+    loopGeneration += 1
+    local generation = loopGeneration
+
+    task.spawn(function()
+        while isActive(generation) do
+            local result = doTick(generation)
+            if not isActive(generation) then
+                break
+            end
+            refreshStatus(false)
+
+            -- Let the hit land, then move on immediately if the coin broke.
+            task.wait(0.06)
+            if isActive(generation) then
+                local destroyed = checkDestroyedTarget()
+                if destroyed then
+                    refreshStatus(false)
+                elseif result == "ok" then
+                    -- Still standing (high health): respect the pet attack cooldown.
+                    task.wait(0.34)
+                elseif result == "mega" then
+                    task.wait(0.2)
+                elseif result == "wait" then
+                    task.wait(0.4)
+                elseif result == "pet" or result == "coin" then
+                    task.wait(0.5)
+                end
+            end
+        end
+    end)
+end
+
+local function getMegaCountdown()
+    local nextAt = tonumber(workspace:GetAttribute("ChristmasRngChestNextAt"))
+    if nextAt and nextAt > 0 then
+        local remaining = nextAt - workspace:GetServerTimeNow()
+        if remaining > 0 then
+            return string.format("Back in %d:%02d", math.floor(remaining / 60), math.floor(remaining % 60))
+        end
+    end
+    return nil
+end
+
+local function refreshMegaStatus(force)
+    local now = os.clock()
+    if not force and now - lastMegaUiUpdate < 0.3 then
+        return
+    end
+    lastMegaUiUpdate = now
+    if not megaStatusText then
+        return
+    end
+    local note = megaState.note
+    if megaEnabled and note == "Watching for spawn" then
+        note = getMegaCountdown() or note
+    end
+    local text = string.format("%s | Destroyed: %d | Pets: %d", note, megaDestroyedCount, megaState.petCount)
+    pcall(function()
+        megaStatusText:Set(text)
+    end)
+end
+
+local function megaTargetAlive(target)
+    if not target then
+        return false
+    end
+    local alive = false
+    pcall(function()
+        alive = target.Parent ~= nil and (tonumber(target:GetAttribute("Health")) or 0) > 0
+    end)
+    return alive
+end
+
+local function checkMegaTargetDestroyed()
+    if not megaState.lastTarget then
+        return false
+    end
+    if megaTargetAlive(megaState.lastTarget) then
+        return false
+    end
+    megaState.lastTarget = nil
+    megaDestroyedCount += 1
+    releasePetFarming()
+    return true
+end
+
+local function doMegaTick(generation)
+    if not (megaEnabled and generation == megaLoopGeneration) then
+        return "stop"
+    end
+    if not net then
+        library = library or getLibrary()
+        net = library and library.Network
+        if net then
+            unlockNetwork(net)
+        end
+    end
+    if not net or type(net.Invoke) ~= "function" or type(net.Fire) ~= "function" then
+        megaState.note = "Waiting for game network..."
+        return "wait"
+    end
+
+    checkMegaTargetDestroyed()
+
+    local chest = findMegaChest()
+    if not chest then
+        megaState.note = "Watching for spawn"
+        if petTargetCoin and isMegaChestCoin(petTargetCoin) then
+            releasePetFarming()
+        end
+        return "wait"
+    end
+
+    local petIds = getMyPetIds()
+    megaState.petCount = #petIds
+    if #petIds == 0 then
+        megaState.note = "No pets equipped"
+        releasePetFarming()
+        return "pet"
+    end
+
+    local coinId = chest:GetAttribute("ID")
+    if coinId == nil then
+        megaState.note = "Waiting for Mega Chest..."
+        return "wait"
+    end
+
+    local okJoin, joined = pcall(net.Invoke, "Join Coin", coinId, petIds)
+    -- A nil result means the network guard dropped the call; refresh it and retry.
+    if type(joined) ~= "table" then
+        unlockNetwork(net)
+        okJoin, joined = pcall(net.Invoke, "Join Coin", coinId, petIds)
+    end
+    if not (megaEnabled and generation == megaLoopGeneration) then
+        return "stop"
+    end
+
+    -- Use all petIds so every equipped pet participates in the mega chest farm.
+    -- The Join Coin response may only mark 1 pet as "success," but we fire Farm Coin
+    -- for every pet so they all attack the chest.
+    for _, petId in ipairs(petIds) do
+        pcall(net.Fire, "Farm Coin", coinId, petId)
+    end
+
+    megaState.lastTarget = chest
+    megaState.note = "Destroying Mega Chest..."
+    applyPetFarming(chest, petIds)
+    return "ok"
+end
+
+local function startMegaLoop()
+    megaLoopGeneration += 1
+    local generation = megaLoopGeneration
+    task.spawn(function()
+        while megaEnabled and generation == megaLoopGeneration do
+            local result = doMegaTick(generation)
+            if not (megaEnabled and generation == megaLoopGeneration) then
+                break
+            end
+            refreshMegaStatus(false)
+
+            task.wait(0.06)
+            if megaEnabled and generation == megaLoopGeneration then
+                local destroyed = checkMegaTargetDestroyed()
+                if destroyed then
+                    megaState.note = "Mega Chest destroyed!"
+                    refreshMegaStatus(true)
+                    task.wait(0.25)
+                elseif result == "ok" then
+                    task.wait(0.34)
+                elseif result == "wait" then
+                    task.wait(0.35)
+                elseif result == "pet" then
+                    task.wait(0.6)
+                end
+            end
+        end
+    end)
+end
+
+local orbLoopEnabled = true
+local orbLoopGeneration = 0
+local orbCoinCollected = 0
+local orbItemCollected = 0
+local lastOrbUiUpdate = 0
+local orbStatusText
+local orbToggle
+local orbEnvCache = nil
+local itemOrbCache = nil
+local orbState = {
+    note = "Watching for orbs",
+    lastCollectAt = 0,
+}
+
+local function getOrbScriptEnv()
+    if orbEnvCache and type(orbEnvCache.Collect) == "function" then
+        return orbEnvCache
+    end
+    local playerScripts = LocalPlayer:FindFirstChild("PlayerScripts")
+    local scripts = playerScripts and playerScripts:FindFirstChild("Scripts", true)
+    local gameFolder = scripts and scripts:FindFirstChild("Game")
+    local orbScript = gameFolder and gameFolder:FindFirstChild("Orbs")
+    if not orbScript then
+        return nil
+    end
+    local ok, env = pcall(getsenv, orbScript)
+    if ok and type(env) == "table" and type(env.Collect) == "function" then
+        orbEnvCache = env
+        return env
+    end
+    return nil
+end
+
+local function getOrbStateTable(env)
+    if not env or type(env.Collect) ~= "function" then
+        return nil
+    end
+    local ok, ups = pcall(debug.getupvalues, env.Collect)
+    if ok and type(ups) == "table" and type(ups[1]) == "table" then
+        return ups[1]
+    end
+    local ok2, first = pcall(debug.getupvalue, env.Collect, 1)
+    if ok2 and type(first) == "table" then
+        return first
+    end
+    return nil
+end
+
+local function collectCoinOrbs()
+    local env = getOrbScriptEnv()
+    if not env then
+        return 0
+    end
+    local things = getThings()
+    local orbFolder = things and things:FindFirstChild("Orbs")
+    local stateTable = getOrbStateTable(env)
+    local collected = 0
+
+    if type(stateTable) == "table" then
+        local keys = {}
+        for part in pairs(stateTable) do
+            keys[#keys + 1] = part
+        end
+        for _, part in ipairs(keys) do
+            if stateTable[part] ~= nil then
+                local ok = pcall(env.Collect, part)
+                if ok then
+                    collected += 1
+                end
+            end
+        end
+    elseif orbFolder then
+        for _, part in ipairs(orbFolder:GetChildren()) do
+            local ok = pcall(env.Collect, part)
+            if ok then
+                collected += 1
+            end
+        end
+    end
+    return collected
+end
+
+local function getItemOrbInternals()
+    if itemOrbCache and type(itemOrbCache.records) == "table" and type(itemOrbCache.collectOrb) == "function" then
+        return itemOrbCache
+    end
+    local client = ReplicatedStorage:FindFirstChild("ChristmasRngClient")
+    local module = client and client:FindFirstChild("ItemOrbs")
+    if not module then
+        return nil
+    end
+    local ok, io = pcall(require, module)
+    if not ok or type(io) ~= "table" or type(io.Scatter) ~= "function" then
+        return nil
+    end
+
+    local launchOrb
+    local scatterUps = debug.getupvalues(io.Scatter)
+    if type(scatterUps) ~= "table" then
+        return nil
+    end
+    for _, v in ipairs(scatterUps) do
+        if type(v) == "function" then
+            local info = debug.getinfo(v)
+            if info and info.numparams == 6 then
+                launchOrb = v
+                break
+            end
+        end
+    end
+    if not launchOrb then
+        for _, v in ipairs(scatterUps) do
+            if type(v) == "function" then
+                launchOrb = v
+                break
+            end
+        end
+    end
+    if not launchOrb then
+
+    return nil
+    end
+
+    local launchInfo = debug.getinfo(launchOrb)
+    local records, stepOrbs
+    for i = 1, (launchInfo and launchInfo.nups or 0) do
+        local okv, v = pcall(debug.getupvalue, launchOrb, i)
+        if okv then
+            if type(v) == "table" and records == nil then
+                records = v
+            elseif type(v) == "function" then
+                local info = debug.getinfo(v)
+                if info and info.numparams == 1 then
+                    stepOrbs = v
+                end
+            end
+        end
+    end
+    if type(records) ~= "table" or not stepOrbs then
+        return nil
+    end
+
+    local collectOrb
+    local stepInfo = debug.getinfo(stepOrbs)
+    for i = 1, (stepInfo and stepInfo.nups or 0) do
+        local okv, v = pcall(debug.getupvalue, stepOrbs, i)
+        if okv and type(v) == "function" then
+            local info = debug.getinfo(v)
+            if info and info.numparams == 2 then
+                collectOrb = v
+                break
+            end
+        end
+    end
+    if type(collectOrb) ~= "function" then
+        return nil
+    end
+
+    itemOrbCache = {
+        records = records,
+        collectOrb = collectOrb,
+    }
+    return itemOrbCache
+end
+
+local function collectItemOrbs()
+    local internals = getItemOrbInternals()
+    if not internals then
+        return 0
+    end
+    local character = LocalPlayer.Character
+    local root = character and (character:FindFirstChild("HumanoidRootPart") or character.PrimaryPart)
+    if not root or not root:IsA("BasePart") then
+        return 0
+    end
+
+    local records = internals.records
+    local snapshot = {}
+    for i = 1, #records do
+
+    local record = records[i]
+        if type(record) == "table" and not record.Done and record.Part and record.Part.Parent then
+            snapshot[#snapshot + 1] = record
+        end
+    end
+
+    local collected = 0
+    for _, record in ipairs(snapshot) do
+        if not record.Done and record.Part and record.Part.Parent then
+            local ok = pcall(internals.collectOrb, record, root)
+            if ok then
+                collected += 1
+            else
+                record.Delay = 0
+                record.Resting = true
+                record.Velocity = Vector3.zero
+                record.Position = root.Position
+                pcall(function()
+                    record.Part.CFrame = CFrame.new(root.Position + Vector3.new(0, record.Half or 0, 0))
+                end)
+            end
+        end
+    end
+    return collected
+end
+
+local function refreshOrbStatus(force)
+    local now = os.clock()
+    if not force and now - lastOrbUiUpdate < 0.25 then
+        return
+    end
+    lastOrbUiUpdate = now
+    if not orbStatusText then
+        return
+    end
+    local text = string.format(
+        "%s | Coin orbs: %d | Item orbs: %d",
+        orbState.note,
+        orbCoinCollected,
+        orbItemCollected
+    )
+    pcall(function()
+        orbStatusText:Set(text)
+    end)
+end
+
+local function orbTick()
+    local coinCount = collectCoinOrbs()
+    local itemCount = collectItemOrbs()
+    if coinCount > 0 then
+        orbCoinCollected += coinCount
+    end
+    if itemCount > 0 then
+        orbItemCollected += itemCount
+    end
+    local now = os.clock()
+    if coinCount > 0 or itemCount > 0 then
+        orbState.note = "Collecting orbs..."
+
+        orbState.lastCollectAt = now
+    elseif orbState.lastCollectAt > 0 and now - orbState.lastCollectAt > 1.2 then
+        orbState.note = "Watching for orbs"
+    end
+end
+
+local function startOrbLoop()
+    orbLoopGeneration += 1
+    local generation = orbLoopGeneration
+    task.spawn(function()
+        while orbLoopEnabled and generation == orbLoopGeneration do
+            pcall(orbTick)
+            refreshOrbStatus(false)
+            task.wait(0.05)
+        end
+    end)
+end
+
+local function cleanup()
+    autoEnabled = false
+    megaEnabled = false
+    petTeleportEnabled = false
+    orbLoopEnabled = false
+    loopGeneration += 1
+    megaLoopGeneration += 1
+    orbLoopGeneration += 1
+    megaState.lastTarget = nil
+    releasePetFarming()
+    pcall(function()
+        window:Unload()
+    end)
+    sweepOldScreens()
+end
+
+tab:CreateSection({
+    name = "COIN FARMING",
+})
+
+toggle = tab:CreateToggle({
+    name = "Auto Destroy Coins",
+    description = "Automatically targets eligible coins with your equipped pets.",
+    value = false,
+    flag = "AutoDestroyCoins",
+    forgetState = true,
+    callback = function(enabled)
+        autoEnabled = enabled
+        state.note = enabled and "Starting..." or "Stopped"
+        if not enabled then
+            loopGeneration += 1
+            if not (megaEnabled and findMegaChest()) then
+                releasePetFarming()
+            end
+        end
+        refreshStatus(true)
+        if enabled then
+            startLoop()
+        end
+    end,
+})
+
+statusText = tab:CreateText({
+    name = "Status",
+    text = "Idle | Destroyed: 0 | Coins: 0 | Pets: 0",
+})
+
+tab:CreateSection({
+    name = "FARMING FILTER",
+})
+
+local areaOptions = { "All Areas" }
+for _, areaName in ipairs(AREA_NAMES) do
+    areaOptions[#areaOptions + 1] = areaName
+end
+
+local areaDropdown = tab:CreateDropdown({
+    name = "Farm Area",
+    description = "Restricts Auto Destroy Coins to the selected area.",
+    options = areaOptions,
+    value = "All Areas",
+    flag = "CoinAreaFilter",
+    forgetState = true,
+    callback = function(selected)
+        coinAreaFilter = selected or "All Areas"
+    end,
+})
+
+tab:CreateSection({
+    name = "MEGA CHEST",
+})
+
+megaToggle = tab:CreateToggle({
+    name = "Auto Destroy Mega Chest",
+    description = "Automatically detects and targets the Mega Chest when it appears.",
+    value = false,
+    flag = "AutoDestroyMegaChest",
+    forgetState = true,
+    callback = function(enabled)
+        megaEnabled = enabled
+        megaState.note = enabled and "Starting..." or "Stopped"
+        if not enabled then
+            megaLoopGeneration += 1
+            if megaState.lastTarget then
+                releasePetFarming()
+            end
+            megaState.lastTarget = nil
+        end
+        refreshMegaStatus(true)
+        if enabled then
+            startMegaLoop()
+        end
+    end,
+})
+
+megaStatusText = tab:CreateText({
+    name = "Mega Status",
+    text = "Idle | Destroyed: 0 | Pets: 0",
+})
+
+extrasTab:CreateSection({
+    name = "ORB COLLECTION",
+})
+
+orbToggle = extrasTab:CreateToggle({
+    name = "Instant Orb Collect",
+    description = "Collects nearby coin orbs and supported event item orbs.",
+
+     value = true,
+    flag = "InstantOrbCollect",
+    forgetState = true,
+    callback = function(enabled)
+        orbLoopEnabled = enabled
+        orbLoopGeneration += 1
+        orbState.note = enabled and "Starting..." or "Stopped"
+        refreshOrbStatus(true)
+        if enabled then
+            startOrbLoop()
+        end
+    end,
+})
+
+orbStatusText = extrasTab:CreateText({
+    name = "Orb Status",
+    text = "Watching for orbs | Coin orbs: 0 | Item orbs: 0",
+})
+
+extrasTab:CreateSection({
+    name = "PET MOVEMENT",
+})
+
+petTeleportToggle = extrasTab:CreateToggle({
+    name = "Teleport Pets to Target",
+    description = "Moves your pets directly to their current farming target.",
+    value = true,
+    flag = "PetTeleport",
+    forgetState = true,
+    callback = function(enabled)
+        petTeleportEnabled = enabled
+        if not enabled then
+            if not autoEnabled and not megaEnabled then
+                releasePetFarming()
+            else
+                clearPetTarget()
+            end
+        else
+            local target
+            if megaState.lastTarget and isCoinAttackable(megaState.lastTarget) then
+                target = megaState.lastTarget
+            elseif state.lastTarget and isCoinAttackable(state.lastTarget) then
+                target = state.lastTarget
+            end
+            if target then
+                local ids = getMyPetIds()
+                if #ids > 0 then
+                    applyPetFarming(target, ids)
+                end
+            end
+        end
+        refreshPetStatus(true)
+    end,
+})
+
+petStatusText = extrasTab:CreateText({
+    name = "Pet Status",
+    text = "On | Ready - pets snap instantly to target",
+})
+
+worldTab:CreateSection({
+    name = "WORLD TELEPORT",
+})
+
+local teleportStatusText = worldTab:CreateText({
+    name = "Teleport Status",
+    text = "Select a destination below.",
+})
+
+for _, areaName in ipairs(AREA_NAMES) do
+    worldTab:CreateButton({
+        name = areaName,
+        description = "Teleport to " .. areaName .. ".",
+        callback = function()
+            local ok, err = teleportToArea(areaName)
+            local message = ok and ("Arrived: " .. areaName) or ("Unable to teleport: " .. tostring(err or "unknown"))
+            pcall(function()
+                teleportStatusText:Set(message)
+            end)
+        end,
+    })
+end
+
+
+
+orbLoopEnabled = true
+orbState.note = "Watching for orbs"
+startOrbLoop()
+refreshStatus(true)
+refreshMegaStatus(true)
+refreshPetStatus(true)
+refreshOrbStatus(true)
+
+getgenv().__PSX_FAN_MOD_MENU = {
+    Destroy = cleanup,
+    Toggle = toggle,
+    Status = state,
+    MegaToggle = megaToggle,
+    MegaStatus = megaState,
+    PetTeleportToggle = petTeleportToggle,
+    OrbToggle = orbToggle,
+    OrbStatus = orbState,
+    GetOrbCounts = function()
+        return orbCoinCollected, orbItemCollected
+    end,
+    GetPetVisual = function()
+        return petTargetCoin, petTargetIds
+    end,
+    TeleportToArea = teleportToArea,
+    GetAreaFilter = function()
+        return coinAreaFilter
+    end,
+    AreaDropdown = areaDropdown,
+    Window = window,
+}
